@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 from pathlib import Path
 from dotenv import load_dotenv
@@ -16,6 +17,29 @@ ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
 DEFAULT_MODEL = "openai/gpt-oss-120b"
+
+ANSWER_STYLES = {
+    "Concise": (
+        "Keep the answer crisp and direct (3-5 sentences or short bullets) "
+        "covering only the essential facts."
+    ),
+    "Exam-Ready": (
+        "Structure the answer clearly for exam revision: start with a direct definition "
+        "or thesis, followed by well-organized bullet points highlighting key terms and "
+        "reasons stated in the guide."
+    ),
+    "Explain Simply (ELI5)": (
+        "Explain the concept in plain, everyday beginner-friendly language. Break down "
+        "technical terms step by step without adding facts outside the Context."
+    ),
+}
+
+
+def clean_citations(text: str) -> str:
+    """Normalize full-width brackets and collapse duplicate adjacent page citations."""
+    text = re.sub(r"【\s*Page\s*(\d+)\s*】", r"[Page \1]", text)
+    text = re.sub(r"(\[Page\s*\d+\])(?:\s*\1)+", r"\1", text)
+    return text
 
 
 class StudyGenRAG:
@@ -56,17 +80,21 @@ class StudyGenRAG:
         return self.store.search(query_vector, top_k=k)
 
     def _build_context(self, matches: list[dict]) -> str:
-        """Format retrieved chunks with filename, page number, and chunk ID for the LLM."""
+        """Format retrieved chunks with filename and page number for the LLM."""
         blocks = []
         for item in matches:
             source = item["metadata"]["source"]
             page = item["metadata"]["page"]
-            chunk_id = item["chunk_id"]
-            header = f"Excerpt metadata -> File: {source} | Page: {page} | Chunk: {chunk_id}"
+            header = f"Excerpt metadata -> File: {source} | Page: {page}"
             blocks.append(f"{header}\n{item['text']}")
         return "\n\n---\n\n".join(blocks)
 
-    def ask(self, question: str, top_k: int | None = None) -> dict:
+    def ask(
+        self,
+        question: str,
+        top_k: int | None = None,
+        style: str = "Concise",
+    ) -> dict:
         """Run the full RAG pipeline: Retrieve -> Augment Prompt -> Generate Answer."""
         cleaned_question = question.strip()
         if not cleaned_question:
@@ -74,6 +102,7 @@ class StudyGenRAG:
 
         matches = self.retrieve(cleaned_question, top_k=top_k)
         context = self._build_context(matches)
+        style_guide = ANSWER_STYLES.get(style, ANSWER_STYLES["Concise"])
 
         # Strict grounding instructions keep answers faithful to the uploaded PDF
         system_prompt = (
@@ -84,7 +113,7 @@ class StudyGenRAG:
             "2. Copy the exact Page number from each excerpt's header and cite it using standard ASCII brackets: [Page X].\n"
             "3. If the Context does not contain enough information to answer the question, "
             "respond clearly: 'I could not find that information in the uploaded study guide.'\n"
-            "4. Keep the explanation clear, accurate, and beginner-friendly."
+            f"4. Style instruction ({style}): {style_guide}"
         )
 
         user_prompt = (
@@ -100,13 +129,13 @@ class StudyGenRAG:
                 {"role": "user", "content": user_prompt},
             ],
             temperature=self.temperature,
-            max_completion_tokens=1024,
+            max_completion_tokens=1200,
             reasoning_effort="low",
         )
 
-        answer_text = (response.choices[0].message.content or "").strip()
+        raw_answer = (response.choices[0].message.content or "").strip()
         return {
-            "answer": answer_text,
+            "answer": clean_citations(raw_answer),
             "sources": matches,
         }
 
@@ -116,25 +145,17 @@ if __name__ == "__main__":
     rag = StudyGenRAG()
     print(f"Ready! Loaded {len(rag.store.chunks)} chunks | Model: {rag.model_name}\n")
 
-    # Test 2 in-scope questions + 1 out-of-scope question to verify grounding & refusals
-    test_questions = [
-        "What was ELIZA?",
-        "What temperature setting is recommended for StudyGen and why?",
-        "What is the capital of France?",
+    test_cases = [
+        ("What was ELIZA?", "Explain Simply (ELI5)"),
+        ("What temperature setting is recommended for StudyGen and why?", "Exam-Ready"),
+        ("What is the capital of France?", "Concise"),
     ]
 
-    for question in test_questions:
+    for question, style in test_cases:
         print("=" * 70)
-        print(f"Question: {question}\n")
+        print(f"Style: {style} | Question: {question}\n")
 
-        result = rag.ask(question)
+        result = rag.ask(question, style=style)
         print("Answer:")
         print(result["answer"])
-
-        print("\nRetrieved Chunks:")
-        for rank, src in enumerate(result["sources"], start=1):
-            print(
-                f"  {rank}. Score: {src['score']:.4f} | "
-                f"{src['chunk_id']} (Page {src['metadata']['page']})"
-            )
         print()
