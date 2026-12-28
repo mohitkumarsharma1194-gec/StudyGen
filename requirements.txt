@@ -3,3 +3,4 @@ python-dotenv
 numpy
 onnxruntime
 groq
+streamlit
