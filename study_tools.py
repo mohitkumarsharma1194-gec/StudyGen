@@ -3,6 +3,7 @@ import re
 import sys
 from rag import StudyGenRAG
 
+# Ensure Windows terminals display special PDF symbols safely
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -21,7 +22,7 @@ def clean_citations(text: str) -> str:
 
 
 class StudyTools:
-    """Generate summaries, flashcards, MCQ quizzes, and exam Q&A from indexed PDFs."""
+    """Generate summaries, flashcards, MCQ quizzes, exam Q&A, and starter prompts."""
 
     def __init__(self, rag: StudyGenRAG):
         self.rag = rag
@@ -449,20 +450,90 @@ class StudyTools:
             item["model_answer"] = clean_citations(item.get("model_answer", ""))
         return items
 
+    def generate_starter_prompts(
+        self,
+        num_prompts: int = 3,
+        source_filter: str | None = None,
+    ) -> list[str]:
+        """Generate short, PDF-specific starter questions for the Ask & Learn tab."""
+        if source_filter and source_filter != "All PDFs":
+            chunks = [
+                c for c in self.rag.store.chunks
+                if c["metadata"]["source"] == source_filter
+            ]
+        else:
+            chunks = list(self.rag.store.chunks)
+
+        if not chunks:
+            return []
+
+        # Sample up to 6 evenly spaced chunks (start to finish) to keep generation fast
+        sample_count = min(6, len(chunks))
+        if sample_count == 1:
+            sampled = [chunks[0]]
+        else:
+            indices = sorted(
+                {
+                    int(i * (len(chunks) - 1) / (sample_count - 1))
+                    for i in range(sample_count)
+                }
+            )
+            sampled = [chunks[i] for i in indices]
+
+        blocks = [
+            f"[File: {c['metadata']['source']} | Page {c['metadata']['page']}]\n{c['text'][:900]}"
+            for c in sampled
+        ]
+        context = "\n\n---\n\n".join(blocks)
+
+        system_prompt = (
+            "You are StudyGen. Write clickable starter questions for a student based ONLY "
+            "on the provided study guide excerpts.\n"
+            "Rules:\n"
+            f"- Output ONLY {num_prompts} distinct questions, one per line.\n"
+            "- No numbering, no bullet symbols, no quotes, and no introductory text.\n"
+            "- Keep each question short and button-friendly (6 to 12 words) ending with '?'.\n"
+            "- Cover different topics from the excerpts rather than repeating one idea."
+        )
+
+        user_prompt = (
+            f"Study guide excerpts:\n{context}\n\n"
+            f"Write {num_prompts} short starter questions (one per line):"
+        )
+
+        response = self.rag.client.chat.completions.create(
+            model=self.rag.model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.3,
+            max_completion_tokens=1500,
+            reasoning_effort="low",
+        )
+
+        raw_text = (response.choices[0].message.content or "").strip()
+
+        # Clean any stray bullets, numbering, or quotes from each line
+        cleaned_lines = []
+        for line in raw_text.splitlines():
+            item = re.sub(r"^\s*(?:\d+[\.\)]\s*|[-*•]\s*)", "", line).strip()
+            item = item.strip("\"' ")
+            if item:
+                cleaned_lines.append(item)
+
+        # Prefer lines that look like actual questions
+        questions = [q for q in cleaned_lines if q.endswith("?")]
+        final_prompts = questions if len(questions) >= num_prompts else cleaned_lines
+        return final_prompts[:num_prompts]
+
 
 if __name__ == "__main__":
-    print("Testing Multi-PDF Library & Exam Prep backend...")
+    print("Testing StudyTools (Starter Prompts + Multi-PDF Library)...")
     rag = StudyGenRAG()
     tools = StudyTools(rag)
 
-    print("Indexed PDFs in Library:", rag.store.list_sources(), "\n")
-
-    for q_type in ["2-Mark Short Answer", "5-Mark Long Answer"]:
-        print("=" * 65)
-        print(f"TESTING: {q_type}")
-        qa_items = tools.generate_exam_qa(question_type=q_type, num_questions=2)
-        for idx, item in enumerate(qa_items, start=1):
-            print(f"\nQ{idx} ({item['source']} | Page {item['page']}): {item['question']}")
-            print(f"Model Answer:\n{item['model_answer']}")
-            print(f"Examiner Key Terms: {', '.join(item['key_terms'])}")
-        print()
+    print("Indexed PDFs:", rag.store.list_sources())
+    print("\nStarter Prompts (All PDFs):")
+    for idx, prompt in enumerate(tools.generate_starter_prompts(), start=1):
+        print(f"  {idx}. {prompt}")

@@ -7,9 +7,8 @@ from ingestion import load_pdf, chunk_pages
 from embeddings import MiniLMEmbedder
 from vector_store import LocalVectorStore
 from rag import StudyGenRAG, ANSWER_STYLES
-from study_tools import StudyTools
+from study_tools import StudyTools, EXAM_QUESTION_TYPES
 
-# Wide layout gives tabs, metrics, flashcards, and quiz options room to breathe
 st.set_page_config(
     page_title="StudyGen - AI Study Workspace",
     page_icon="📚",
@@ -26,6 +25,7 @@ def load_rag_pipeline() -> StudyGenRAG:
 def init_session_state() -> None:
     """Initialize all Streamlit session state keys safely."""
     defaults = {
+        "active_scope": "All PDFs",
         "messages": [],
         "summary_output": "",
         "summary_mode_used": "Structured Study Notes",
@@ -36,6 +36,9 @@ def init_session_state() -> None:
         "quiz_questions": [],
         "quiz_submitted": False,
         "quiz_id": 0,
+        "exam_qa_items": [],
+        "exam_qa_type": "5-Mark Long Answer",
+        "starter_prompts_cache": {},
     }
     for key, value in defaults.items():
         if key not in st.session_state:
@@ -43,7 +46,7 @@ def init_session_state() -> None:
 
 
 def reset_study_workspace() -> None:
-    """Clear generated chat, summary, flashcards, and quiz after indexing a new PDF."""
+    """Clear generated chat, summary, flashcards, quiz, exam prep, and cached prompts."""
     st.session_state.messages = []
     st.session_state.summary_output = ""
     st.session_state.flashcards = []
@@ -53,35 +56,53 @@ def reset_study_workspace() -> None:
     st.session_state.quiz_questions = []
     st.session_state.quiz_submitted = False
     st.session_state.quiz_id += 1
+    st.session_state.exam_qa_items = []
+    st.session_state.starter_prompts_cache = {}
 
 
-def index_uploaded_pdf(uploaded_file) -> int:
-    """Save an uploaded PDF to data/, chunk it, embed it, and rebuild vector_db/."""
+def add_uploaded_pdfs(uploaded_files) -> list[tuple[str, int]]:
+    """Save one or more PDFs to data/, embed them, and add them to vector_db/."""
     data_dir = Path("data")
     data_dir.mkdir(parents=True, exist_ok=True)
 
-    safe_name = Path(uploaded_file.name).name
-    pdf_path = data_dir / safe_name
-    pdf_path.write_bytes(uploaded_file.getbuffer())
-
-    pages = load_pdf(str(pdf_path))
-    chunks = chunk_pages(pages, chunk_size=800, chunk_overlap=150)
-
     embedder = MiniLMEmbedder()
-    vectors = embedder.embed_texts([c["text"] for c in chunks])
-
     store = LocalVectorStore()
-    store.save(vectors, chunks)
-    return len(chunks)
+    indexed_summary = []
+
+    for uploaded_file in uploaded_files:
+        safe_name = Path(uploaded_file.name).name
+        pdf_path = data_dir / safe_name
+        pdf_path.write_bytes(uploaded_file.getbuffer())
+
+        pages = load_pdf(str(pdf_path))
+        chunks = chunk_pages(pages, chunk_size=800, chunk_overlap=150)
+        if not chunks:
+            continue
+
+        vectors = embedder.embed_texts([c["text"] for c in chunks])
+        source_name = chunks[0]["metadata"]["source"]
+        count = store.add_document(vectors, chunks, source_name=source_name)
+        indexed_summary.append((source_name, count))
+
+    return indexed_summary
 
 
-def page_range_selector(stats: dict, key: str) -> tuple[int, int]:
-    """Render a safe page-range slider (handles single-page PDFs without crashing)."""
+def page_range_selector(
+    stats: dict, active_scope: str, key: str
+) -> tuple[int, int] | None:
+    """Render a page-range slider when studying a single PDF."""
+    if active_scope == "All PDFs" and len(stats["sources"]) > 1:
+        st.caption(
+            "Studying across all PDFs. Select a single PDF in the sidebar to filter by page range."
+        )
+        return None
+
     min_p = stats["min_page"]
     max_p = stats["max_page"]
     if min_p >= max_p:
-        st.caption(f"Page scope: Page {min_p} (single-page PDF)")
+        st.caption(f"Page scope: Page {min_p}")
         return (min_p, max_p)
+
     return st.slider(
         "Page range",
         min_value=min_p,
@@ -95,39 +116,97 @@ def flashcards_to_csv(cards: list[dict]) -> str:
     """Convert generated flashcards into an Anki/Quizlet-friendly CSV string."""
     buffer = io.StringIO()
     writer = csv.writer(buffer)
-    writer.writerow(["Front", "Back", "Tag", "Page"])
+    writer.writerow(["Front", "Back", "Tag", "Source", "Page"])
     for card in cards:
-        writer.writerow([card["front"], card["back"], card["tag"], card["page"]])
+        writer.writerow(
+            [
+                card["front"],
+                card["back"],
+                card["tag"],
+                card.get("source", ""),
+                card["page"],
+            ]
+        )
     return buffer.getvalue()
 
 
+def exam_qa_to_markdown(items: list[dict], question_type: str) -> str:
+    """Export generated exam questions, model answers, and key terms as Markdown."""
+    lines = [f"# StudyGen Exam Prep ({question_type})\n"]
+    for idx, item in enumerate(items, start=1):
+        source = item.get("source", "")
+        page = item.get("page", "")
+        terms = ", ".join(item.get("key_terms", []))
+        lines.append(f"## Q{idx}. {item['question']}")
+        lines.append(f"*Source: {source} (Page {page})*\n")
+        lines.append(f"**Model Answer:**\n{item['model_answer']}\n")
+        lines.append(f"**Examiner Key Terms:** {terms}\n")
+        lines.append("---\n")
+    return "\n".join(lines)
+
+
 def render_sources(sources: list[dict]) -> None:
-    """Show retrieved chunks inside a collapsible drawer below each chat answer."""
+    """Show retrieved excerpts inside a collapsible drawer below each chat answer."""
     if not sources:
         return
     with st.expander("View retrieved sources"):
         for rank, src in enumerate(sources, start=1):
             page = src["metadata"]["page"]
             source_name = src["metadata"]["source"]
-            score = src["score"]
             snippet = src["text"][:220].replace("\n", " ")
             st.markdown(
-                f"**{rank}. Page {page}** (`{src['chunk_id']}` | "
-                f"Score: `{score:.4f}` | {source_name})\n\n"
+                f"**{rank}. {source_name} — Page {page}**\n\n"
                 f"> {snippet}..."
             )
 
 
+def get_starter_prompts(
+    tools: StudyTools,
+    active_scope: str,
+    source_filter: str | None,
+    library_docs: list[dict],
+) -> tuple[list[str], str]:
+    """Return cached PDF-specific starter prompts, regenerating when scope or library changes."""
+    fallback = [
+        "What are the main topics covered in these study notes?",
+        "Explain the most important concepts in simple terms.",
+        "List the key techniques or steps recommended in this guide.",
+    ]
+
+    # Cache key updates automatically when switching Study Scope or adding/removing PDFs
+    library_sig = ",".join(f"{d['source']}:{d['chunks']}" for d in library_docs)
+    cache_key = f"{active_scope}|{library_sig}"
+
+    cache = st.session_state.starter_prompts_cache
+    if cache_key not in cache:
+        try:
+            with st.spinner("Tailoring starter questions to your PDF..."):
+                generated = tools.generate_starter_prompts(
+                    num_prompts=3, source_filter=source_filter
+                )
+            cache[cache_key] = generated if generated else fallback
+        except Exception:
+            cache[cache_key] = fallback
+
+    return cache[cache_key], cache_key
+
+
 def handle_chat_question(
-    question: str, rag: StudyGenRAG, top_k: int, style: str
+    question: str,
+    rag: StudyGenRAG,
+    top_k: int,
+    style: str,
+    source_filter: str | None,
 ) -> None:
     """Run RAG for one question and append both turns to chat history."""
     cleaned = question.strip()
     if not cleaned:
         return
     st.session_state.messages.append({"role": "user", "content": cleaned})
-    with st.spinner("Searching study guide and generating answer..."):
-        result = rag.ask(cleaned, top_k=top_k, style=style)
+    with st.spinner("Searching your study guides and generating answer..."):
+        result = rag.ask(
+            cleaned, top_k=top_k, style=style, source_filter=source_filter
+        )
     st.session_state.messages.append(
         {
             "role": "assistant",
@@ -140,71 +219,136 @@ def handle_chat_question(
 
 init_session_state()
 
-# Sidebar: PDF upload, retrieval controls, and workspace reset
+# Check if at least one PDF is indexed
+store_exists = LocalVectorStore().exists()
+rag = None
+tools = None
+library_docs = []
+
+if store_exists:
+    try:
+        rag = load_rag_pipeline()
+        tools = StudyTools(rag)
+        library_docs = rag.store.list_sources()
+    except Exception as exc:
+        st.error(f"Could not initialize StudyGen: {exc}")
+        st.stop()
+
+# ==============================================================================
+# SIDEBAR: SUBJECT LIBRARY & CONTROLS
+# ==============================================================================
 with st.sidebar:
     st.title("📚 StudyGen")
-    st.caption("Local ONNX MiniLM + Groq 120B")
+    st.caption("Your AI Study Workspace")
     st.divider()
 
-    st.subheader("Retrieval Settings")
-    top_k = st.slider(
-        "Chunks retrieved per question (top_k)",
-        min_value=1,
-        max_value=8,
-        value=4,
+    st.subheader("📂 Subject Library")
+    uploaded_pdfs = st.file_uploader(
+        "Add one or more PDFs",
+        type=["pdf"],
+        accept_multiple_files=True,
     )
-
-    st.divider()
-    st.subheader("Upload Study Guide (PDF)")
-    uploaded_pdf = st.file_uploader("Choose a PDF file", type=["pdf"])
-    if uploaded_pdf is not None:
-        if st.button("Process & Index PDF", type="primary", use_container_width=True):
-            with st.spinner("Reading, chunking, and embedding PDF..."):
-                chunk_count = index_uploaded_pdf(uploaded_pdf)
+    if uploaded_pdfs:
+        if st.button(
+            f"Add {len(uploaded_pdfs)} PDF(s) to Library",
+            type="primary",
+            use_container_width=True,
+        ):
+            with st.spinner("Reading and indexing uploaded PDF(s)..."):
+                added = add_uploaded_pdfs(uploaded_pdfs)
             load_rag_pipeline.clear()
-            reset_study_workspace()
-            st.success(f"Indexed {chunk_count} chunks from {uploaded_pdf.name}!")
+            st.session_state.starter_prompts_cache = {}
+            if added:
+                st.success(f"Added {len(added)} PDF(s) to your library!")
+            else:
+                st.warning("No readable text was found in the uploaded PDF(s).")
             st.rerun()
 
+    # Study scope selector and per-PDF library manager
+    if library_docs:
+        st.divider()
+        doc_names = [d["source"] for d in library_docs]
+        scope_options = ["All PDFs"] + doc_names
+
+        if st.session_state.active_scope not in scope_options:
+            st.session_state.active_scope = "All PDFs"
+
+        selected_scope = st.selectbox(
+            "Study Scope",
+            options=scope_options,
+            index=scope_options.index(st.session_state.active_scope),
+            help="Study across all uploaded chapters together or focus on a single PDF.",
+        )
+        st.session_state.active_scope = selected_scope
+
+        with st.expander(f"Manage Library ({len(library_docs)} PDFs)", expanded=False):
+            for doc in library_docs:
+                col_name, col_del = st.columns([4, 1])
+                col_name.markdown(f"**{doc['source']}**  \n*{doc['pages']} pages*")
+                if col_del.button(
+                    "🗑️",
+                    key=f"del_{doc['source']}",
+                    help=f"Remove {doc['source']} from library",
+                ):
+                    LocalVectorStore().remove_document(doc["source"])
+                    if st.session_state.active_scope == doc["source"]:
+                        st.session_state.active_scope = "All PDFs"
+                    load_rag_pipeline.clear()
+                    reset_study_workspace()
+                    st.rerun()
+
     st.divider()
+    with st.expander("Advanced Settings", expanded=False):
+        top_k = st.slider(
+            "Passages retrieved per answer",
+            min_value=1,
+            max_value=8,
+            value=4,
+        )
+
     if st.button("Reset Workspace", use_container_width=True):
         reset_study_workspace()
         st.rerun()
 
-# Require an indexed vector_db/ before loading tabs
-if not LocalVectorStore().exists():
+# Stop cleanly with an onboarding prompt if the library is empty
+if not library_docs or rag is None or tools is None:
     st.title("📚 Welcome to StudyGen")
-    st.info("No indexed PDF found yet. Upload a PDF in the sidebar to begin.")
+    st.info(
+        "Your Subject Library is empty. Upload one or more lecture PDFs in the sidebar to get started."
+    )
     st.stop()
 
-try:
-    rag = load_rag_pipeline()
-    tools = StudyTools(rag)
-    stats = tools.get_document_stats()
-except Exception as exc:
-    st.error(f"Could not initialize StudyGen: {exc}")
-    st.stop()
+active_scope = st.session_state.active_scope
+source_filter = None if active_scope == "All PDFs" else active_scope
+stats = tools.get_document_stats(source_filter=source_filter)
 
-# Header + Document Metrics Bar
-active_doc = stats["sources"][0] if stats["sources"] else "Unknown PDF"
+# Clean Header
 st.title("📚 StudyGen Workspace")
-st.caption(f"Active Study Guide: **{active_doc}**")
-
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("Pages Indexed", stats["total_pages"])
-m2.metric("Text Chunks", stats["total_chunks"])
-m3.metric("Active LLM", "gpt-oss-120b")
-m4.metric("Embeddings", "Local ONNX")
+if active_scope == "All PDFs":
+    if len(library_docs) == 1:
+        st.caption(f"Studying: **{library_docs[0]['source']}**")
+    else:
+        st.caption(
+            f"Studying across **{len(library_docs)} PDFs** in your Subject Library"
+        )
+else:
+    st.caption(f"Focused on: **{active_scope}**")
 
 st.divider()
 
-# 4-Tab Student Workspace
-tab_chat, tab_summary, tab_cards, tab_quiz = st.tabs(
-    ["💬 Ask & Learn", "📝 Smart Summary", "🗂️ Flashcards", "✅ Practice Quiz"]
+# 5-Tab Student Workspace
+tab_chat, tab_summary, tab_cards, tab_quiz, tab_exam = st.tabs(
+    [
+        "💬 Ask & Learn",
+        "📝 Smart Summary",
+        "🗂️ Flashcards",
+        "✅ Practice Quiz",
+        "✍️ Exam Prep",
+    ]
 )
 
 # ==============================================================================
-# TAB 1: ASK & LEARN (CHAT WITH ANSWER STYLES)
+# TAB 1: ASK & LEARN (DYNAMIC PDF-AWARE STARTER PROMPTS)
 # ==============================================================================
 with tab_chat:
     style_col, clear_col = st.columns([4, 1])
@@ -220,21 +364,29 @@ with tab_chat:
             st.session_state.messages = []
             st.rerun()
 
-    # Starter prompts when the chat is fresh
     if not st.session_state.messages:
-        st.caption("Try a quick starter prompt:")
-        starter_prompts = [
-            "What are the main topics covered in this study guide?",
-            "Explain the most important concepts in simple terms.",
-            "List the key techniques or steps recommended in this guide.",
-        ]
+        starter_prompts, prompt_cache_key = get_starter_prompts(
+            tools, active_scope, source_filter, library_docs
+        )
+
+        hint_col, refresh_col = st.columns([5, 1])
+        hint_col.caption("Suggested questions from your current study guide:")
+        if refresh_col.button(
+            "🔄 Refresh", key="refresh_starters", use_container_width=True
+        ):
+            st.session_state.starter_prompts_cache.pop(prompt_cache_key, None)
+            st.rerun()
+
         s_cols = st.columns(len(starter_prompts))
         for idx, starter in enumerate(starter_prompts):
-            if s_cols[idx].button(starter, key=f"starter_{idx}", use_container_width=True):
-                handle_chat_question(starter, rag, top_k, answer_style)
+            if s_cols[idx].button(
+                starter, key=f"starter_{idx}", use_container_width=True
+            ):
+                handle_chat_question(
+                    starter, rag, top_k, answer_style, source_filter
+                )
                 st.rerun()
 
-    # Render chat history
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             if msg["role"] == "assistant" and msg.get("style"):
@@ -243,7 +395,6 @@ with tab_chat:
             if msg["role"] == "assistant":
                 render_sources(msg.get("sources", []))
 
-    # Question input form (works cleanly inside tabs across all Streamlit versions)
     with st.form("ask_form", clear_on_submit=True):
         input_col, btn_col = st.columns([5, 1])
         user_question = input_col.text_input(
@@ -255,7 +406,9 @@ with tab_chat:
             "Ask", type="primary", use_container_width=True
         )
         if submitted and user_question.strip():
-            handle_chat_question(user_question, rag, top_k, answer_style)
+            handle_chat_question(
+                user_question, rag, top_k, answer_style, source_filter
+            )
             st.rerun()
 
 # ==============================================================================
@@ -271,11 +424,13 @@ with tab_summary:
         )
         summary_topic = st.text_input(
             "Optional focus topic",
-            placeholder="Leave blank for entire selected range (e.g., Prompt Engineering)",
+            placeholder="Leave blank for entire selected scope (e.g., Prompt Engineering)",
             key="summary_topic",
         )
     with c2:
-        summary_pages = page_range_selector(stats, key="summary_pages")
+        summary_pages = page_range_selector(
+            stats, active_scope, key="summary_pages"
+        )
         st.write("")
         if st.button("Generate Summary", type="primary", use_container_width=True):
             try:
@@ -284,6 +439,7 @@ with tab_summary:
                         mode=summary_mode,
                         topic=summary_topic,
                         page_range=summary_pages,
+                        source_filter=source_filter,
                     )
                 st.session_state.summary_output = output
                 st.session_state.summary_mode_used = summary_mode
@@ -301,7 +457,7 @@ with tab_summary:
         )
 
 # ==============================================================================
-# TAB 3: FLASHCARDS (ACTIVE RECALL + CSV EXPORT)
+# TAB 3: FLASHCARDS
 # ==============================================================================
 with tab_cards:
     st.subheader("Active-Recall Flashcards")
@@ -311,19 +467,20 @@ with tab_cards:
     with fc2:
         card_topic = st.text_input(
             "Optional focus topic",
-            placeholder="Leave blank for full range (e.g., RAG pipeline)",
+            placeholder="Leave blank for full scope (e.g., RAG pipeline)",
             key="card_topic",
         )
     with fc3:
-        card_pages = page_range_selector(stats, key="card_pages")
+        card_pages = page_range_selector(stats, active_scope, key="card_pages")
 
     if st.button("Generate Flashcards", type="primary"):
         try:
-            with st.spinner("Building flashcards from your study guide..."):
+            with st.spinner("Building flashcards from your study material..."):
                 cards = tools.generate_flashcards(
                     num_cards=num_cards,
                     topic=card_topic,
                     page_range=card_pages,
+                    source_filter=source_filter,
                 )
             st.session_state.flashcards = cards
             st.session_state.card_index = 0
@@ -340,7 +497,6 @@ with tab_cards:
         idx = st.session_state.card_index
         current = cards[idx]
 
-        # Mastery tracker
         mastered_count = sum(
             1 for v in st.session_state.card_status.values() if v == "mastered"
         )
@@ -352,7 +508,6 @@ with tab_cards:
             text=f"Mastered: {mastered_count}/{total_cards}  |  Needs Review: {review_count}",
         )
 
-        # Card surface
         status_label = st.session_state.card_status.get(idx)
         badge = ""
         if status_label == "mastered":
@@ -360,28 +515,30 @@ with tab_cards:
         elif status_label == "review":
             badge = " • 🔁 Review Again"
 
+        source_label = current.get("source", "")
         with st.container(border=True):
             st.caption(
                 f"Card {idx + 1} of {total_cards} • Topic: **{current['tag']}** • "
-                f"Source: **Page {current['page']}**{badge}"
+                f"**{source_label} (Page {current['page']})**{badge}"
             )
             st.markdown(f"### {current['front']}")
 
             if st.session_state.show_answer:
                 st.divider()
                 st.markdown(f"**Answer:** {current['back']}")
-                st.caption(f"Reference: [Page {current['page']}]")
+                st.caption(f"Reference: [{source_label}, Page {current['page']}]")
             else:
                 st.caption("Think of the answer first, then click Flip Card.")
 
-        # Navigation and mastery controls
         nav1, nav2, nav3, nav4, nav5 = st.columns(5)
         if nav1.button("⬅️ Previous", disabled=(idx == 0), use_container_width=True):
             st.session_state.card_index -= 1
             st.session_state.show_answer = False
             st.rerun()
 
-        flip_label = "🙈 Hide Answer" if st.session_state.show_answer else "🔄 Flip Card"
+        flip_label = (
+            "🙈 Hide Answer" if st.session_state.show_answer else "🔄 Flip Card"
+        )
         if nav2.button(flip_label, type="primary", use_container_width=True):
             st.session_state.show_answer = not st.session_state.show_answer
             st.rerun()
@@ -416,7 +573,7 @@ with tab_cards:
         )
 
 # ==============================================================================
-# TAB 4: PRACTICE QUIZ (MCQ + GRADING + MISSED PAGES)
+# TAB 4: PRACTICE QUIZ
 # ==============================================================================
 with tab_quiz:
     st.subheader("Self-Test Practice Quiz")
@@ -428,11 +585,11 @@ with tab_quiz:
     with qc3:
         quiz_topic = st.text_input(
             "Optional focus topic",
-            placeholder="Leave blank for full range",
+            placeholder="Leave blank for full scope",
             key="quiz_topic",
         )
     with qc4:
-        quiz_pages = page_range_selector(stats, key="quiz_pages")
+        quiz_pages = page_range_selector(stats, active_scope, key="quiz_pages")
 
     if st.button("Generate Quiz", type="primary"):
         try:
@@ -442,6 +599,7 @@ with tab_quiz:
                     difficulty=difficulty,
                     topic=quiz_topic,
                     page_range=quiz_pages,
+                    source_filter=source_filter,
                 )
             st.session_state.quiz_questions = questions
             st.session_state.quiz_submitted = False
@@ -470,24 +628,30 @@ with tab_quiz:
                 if st.session_state.quiz_submitted:
                     chosen = st.session_state.get(f"quiz_{qid}_q_{i}")
                     correct_opt = q["options"][q["correct_index"]]
+                    ref_text = (
+                        f"[{q['source']}, Page {q['page']}]"
+                        if q.get("source")
+                        else f"[Page {q['page']}]"
+                    )
                     if chosen == correct_opt:
-                        st.success(
-                            f"Correct! {q['explanation']} [Page {q['page']}]"
-                        )
+                        st.success(f"Correct! {q['explanation']} {ref_text}")
                     else:
-                        chosen_note = chosen if chosen is not None else "No answer selected"
+                        chosen_note = (
+                            chosen if chosen is not None else "No answer selected"
+                        )
                         st.error(
                             f"Your answer: {chosen_note} | Correct answer: **{correct_opt}**\n\n"
-                            f"{q['explanation']} [Page {q['page']}]"
+                            f"{q['explanation']} {ref_text}"
                         )
 
         b1, b2 = st.columns([1, 1])
         if not st.session_state.quiz_submitted:
-            if b1.button("Submit & Grade Quiz", type="primary", use_container_width=True):
+            if b1.button(
+                "Submit & Grade Quiz", type="primary", use_container_width=True
+            ):
                 st.session_state.quiz_submitted = True
                 st.rerun()
         else:
-            # Compute final score and identify pages to re-read
             correct_count = 0
             missed_pages = set()
             for i, q in enumerate(questions):
@@ -513,3 +677,72 @@ with tab_quiz:
                 st.session_state.quiz_submitted = False
                 st.session_state.quiz_id += 1
                 st.rerun()
+
+# ==============================================================================
+# TAB 5: EXAM PREP (2-MARK, 5-MARK, AND VIVA QUESTIONS)
+# ==============================================================================
+with tab_exam:
+    st.subheader("Short-Answer, Long-Answer & Viva Prep")
+    ec1, ec2, ec3, ec4 = st.columns([1.4, 0.9, 1.4, 1.3])
+    with ec1:
+        exam_type = st.selectbox("Question format", EXAM_QUESTION_TYPES)
+    with ec2:
+        exam_count = st.slider(
+            "Questions", min_value=2, max_value=8, value=4, key="exam_count"
+        )
+    with ec3:
+        exam_topic = st.text_input(
+            "Optional focus topic",
+            placeholder="Leave blank for full scope",
+            key="exam_topic",
+        )
+    with ec4:
+        exam_pages = page_range_selector(stats, active_scope, key="exam_pages")
+
+    if st.button("Generate Exam Questions", type="primary"):
+        try:
+            with st.spinner(f"Preparing {exam_type} questions..."):
+                items = tools.generate_exam_qa(
+                    question_type=exam_type,
+                    num_questions=exam_count,
+                    topic=exam_topic,
+                    page_range=exam_pages,
+                    source_filter=source_filter,
+                )
+            st.session_state.exam_qa_items = items
+            st.session_state.exam_qa_type = exam_type
+            st.rerun()
+        except Exception as exc:
+            st.error(str(exc))
+
+    qa_items = st.session_state.exam_qa_items
+    if qa_items:
+        st.divider()
+        top_left, top_right = st.columns([3, 1])
+        top_left.caption(
+            f"Showing {len(qa_items)} **{st.session_state.exam_qa_type}** questions — "
+            "try answering mentally before expanding each model answer."
+        )
+        reveal_all = top_right.toggle("Reveal all answers", value=False)
+
+        for idx, item in enumerate(qa_items, start=1):
+            with st.container(border=True):
+                st.markdown(f"**Q{idx}. {item['question']}**")
+                st.caption(f"Source: {item['source']} • Page {item['page']}")
+
+                with st.expander(
+                    "👁️ View Model Answer & Examiner Key Terms",
+                    expanded=reveal_all,
+                ):
+                    st.markdown(item["model_answer"])
+                    if item.get("key_terms"):
+                        terms_md = "  ".join(f"`{term}`" for term in item["key_terms"])
+                        st.markdown(f"**Examiner Key Terms:** {terms_md}")
+
+        st.write("")
+        st.download_button(
+            label="⬇️ Download Exam Prep Sheet (.md)",
+            data=exam_qa_to_markdown(qa_items, st.session_state.exam_qa_type),
+            file_name="studygen_exam_prep.md",
+            mime="text/markdown",
+        )
