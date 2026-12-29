@@ -3,9 +3,14 @@ import re
 import sys
 from rag import StudyGenRAG
 
-# Ensure Windows CMD displays special PDF symbols safely
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+EXAM_QUESTION_TYPES = [
+    "2-Mark Short Answer",
+    "5-Mark Long Answer",
+    "Viva / Oral Prep",
+]
 
 
 def clean_citations(text: str) -> str:
@@ -16,18 +21,25 @@ def clean_citations(text: str) -> str:
 
 
 class StudyTools:
-    """Generate summaries, flashcards, and MCQ quizzes strictly from the indexed study guide."""
+    """Generate summaries, flashcards, MCQ quizzes, and exam Q&A from indexed PDFs."""
 
     def __init__(self, rag: StudyGenRAG):
-        # Reuse the already-loaded vector store, ONNX embedder, and Groq client
         self.rag = rag
 
-    def get_document_stats(self) -> dict:
-        """Return basic info about the currently indexed PDF for the UI header and filters."""
-        chunks = self.rag.store.chunks
+    def get_document_stats(self, source_filter: str | None = None) -> dict:
+        """Return page and file metadata for all PDFs or a single selected PDF."""
+        all_chunks = self.rag.store.chunks
+        if source_filter and source_filter != "All PDFs":
+            chunks = [
+                c for c in all_chunks if c["metadata"]["source"] == source_filter
+            ]
+        else:
+            chunks = all_chunks
+
         if not chunks:
             return {
                 "sources": [],
+                "source_details": self.rag.store.list_sources(),
                 "total_chunks": 0,
                 "total_pages": 0,
                 "min_page": 1,
@@ -38,6 +50,7 @@ class StudyTools:
         pages = sorted({int(c["metadata"]["page"]) for c in chunks})
         return {
             "sources": sources,
+            "source_details": self.rag.store.list_sources(),
             "total_chunks": len(chunks),
             "total_pages": len(pages),
             "min_page": pages[0],
@@ -48,42 +61,44 @@ class StudyTools:
         self,
         topic: str = "",
         page_range: tuple[int, int] | None = None,
+        source_filter: str | None = None,
         max_chars: int = 24000,
     ) -> str:
-        """Select chunks by optional topic search and/or page range, capped at max_chars."""
+        """Select chunks by optional PDF filter, topic search, and/or page range."""
         cleaned_topic = topic.strip()
 
         if cleaned_topic:
-            # Semantic search when the student specifies a focus topic
-            selected = self.rag.retrieve(cleaned_topic, top_k=10)
-            if page_range is not None:
-                start_p, end_p = page_range
-                selected = [
-                    c for c in selected
-                    if start_p <= int(c["metadata"]["page"]) <= end_p
-                ]
+            selected = self.rag.retrieve(
+                cleaned_topic, top_k=10, source_filter=source_filter
+            )
         else:
-            # Full-document or page-range reading in original order
-            selected = list(self.rag.store.chunks)
-            if page_range is not None:
-                start_p, end_p = page_range
+            if source_filter and source_filter != "All PDFs":
                 selected = [
-                    c for c in selected
-                    if start_p <= int(c["metadata"]["page"]) <= end_p
+                    c for c in self.rag.store.chunks
+                    if c["metadata"]["source"] == source_filter
                 ]
+            else:
+                selected = list(self.rag.store.chunks)
+
+        if page_range is not None:
+            start_p, end_p = page_range
+            selected = [
+                c for c in selected
+                if start_p <= int(c["metadata"]["page"]) <= end_p
+            ]
 
         if not selected:
             raise ValueError(
-                "No chunks matched your selected page range or topic. "
-                "Try widening the page range or clearing the topic filter."
+                "No study material matched your selected PDF, page range, or topic. "
+                "Try widening the filter."
             )
 
         blocks = []
         total_chars = 0
         for item in selected:
+            source = item["metadata"]["source"]
             page = item["metadata"]["page"]
-            chunk_id = item["chunk_id"]
-            block = f"[Page {page} | Chunk {chunk_id}]\n{item['text']}"
+            block = f"[File: {source} | Page {page}]\n{item['text']}"
             if total_chars + len(block) > max_chars and blocks:
                 break
             blocks.append(block)
@@ -96,9 +111,12 @@ class StudyTools:
         mode: str = "Structured Study Notes",
         topic: str = "",
         page_range: tuple[int, int] | None = None,
+        source_filter: str | None = None,
     ) -> str:
         """Create a grounded Markdown summary in one of three student-friendly formats."""
-        context = self._select_context(topic=topic, page_range=page_range)
+        context = self._select_context(
+            topic=topic, page_range=page_range, source_filter=source_filter
+        )
 
         mode_instructions = {
             "Quick Overview": (
@@ -152,9 +170,12 @@ class StudyTools:
         num_cards: int = 8,
         topic: str = "",
         page_range: tuple[int, int] | None = None,
+        source_filter: str | None = None,
     ) -> list[dict]:
-        """Generate structured Front/Back flashcards strictly grounded in the PDF."""
-        context = self._select_context(topic=topic, page_range=page_range)
+        """Generate structured Front/Back flashcards strictly grounded in the selected PDF(s)."""
+        context = self._select_context(
+            topic=topic, page_range=page_range, source_filter=source_filter
+        )
 
         schema = {
             "type": "object",
@@ -166,10 +187,11 @@ class StudyTools:
                         "properties": {
                             "front": {"type": "string"},
                             "back": {"type": "string"},
+                            "source": {"type": "string"},
                             "page": {"type": "integer"},
                             "tag": {"type": "string"},
                         },
-                        "required": ["front", "back", "page", "tag"],
+                        "required": ["front", "back", "source", "page", "tag"],
                         "additionalProperties": False,
                     },
                 }
@@ -183,8 +205,9 @@ class StudyTools:
             "Rules:\n"
             "- Every front should be a clear question, concept, or term.\n"
             "- Every back should be a concise, accurate answer (1-3 sentences) found in the Context.\n"
+            "- Set 'source' to the exact filename from the matching excerpt header.\n"
             "- Set 'page' to the exact integer page number from the matching excerpt header.\n"
-            "- Set 'tag' to a short 1-3 word topic label (e.g., 'Prompting', 'Git Basics').\n"
+            "- Set 'tag' to a short 1-3 word topic label.\n"
             "- Do not invent outside facts."
         )
 
@@ -215,8 +238,7 @@ class StudyTools:
         )
 
         content = (response.choices[0].message.content or "{}").strip()
-        data = json.loads(content)
-        return data.get("cards", [])
+        return json.loads(content).get("cards", [])
 
     def generate_quiz(
         self,
@@ -224,9 +246,12 @@ class StudyTools:
         difficulty: str = "Medium",
         topic: str = "",
         page_range: tuple[int, int] | None = None,
+        source_filter: str | None = None,
     ) -> list[dict]:
-        """Generate multiple-choice practice questions with explanations and page citations."""
-        context = self._select_context(topic=topic, page_range=page_range)
+        """Generate multiple-choice practice questions with explanations and source citations."""
+        context = self._select_context(
+            topic=topic, page_range=page_range, source_filter=source_filter
+        )
 
         schema = {
             "type": "object",
@@ -243,6 +268,7 @@ class StudyTools:
                             },
                             "correct_index": {"type": "integer"},
                             "explanation": {"type": "string"},
+                            "source": {"type": "string"},
                             "page": {"type": "integer"},
                         },
                         "required": [
@@ -250,6 +276,7 @@ class StudyTools:
                             "options",
                             "correct_index",
                             "explanation",
+                            "source",
                             "page",
                         ],
                         "additionalProperties": False,
@@ -273,7 +300,7 @@ class StudyTools:
             "- Every question MUST have exactly 4 distinct options (do NOT prefix options with 'A.', 'B.', etc.).\n"
             "- Set 'correct_index' to 0, 1, 2, or 3 matching the right option in the 'options' list.\n"
             "- Write a clear 1-2 sentence 'explanation' grounded in the Context.\n"
-            "- Set 'page' to the exact integer page number from the matching excerpt header.\n"
+            "- Set 'source' and 'page' to the exact filename and integer page number from the excerpt header.\n"
             f"- Difficulty ({difficulty}): {diff_guide}"
         )
 
@@ -306,44 +333,136 @@ class StudyTools:
         content = (response.choices[0].message.content or "{}").strip()
         data = json.loads(content)
 
-        # Basic safety check so malformed items never crash the Streamlit UI
         valid_questions = []
         for q in data.get("questions", []):
             options = q.get("options", [])
             idx = q.get("correct_index", -1)
             if len(options) == 4 and 0 <= idx < 4:
                 valid_questions.append(q)
-
         return valid_questions
+
+    def generate_exam_qa(
+        self,
+        question_type: str = "5-Mark Long Answer",
+        num_questions: int = 4,
+        topic: str = "",
+        page_range: tuple[int, int] | None = None,
+        source_filter: str | None = None,
+    ) -> list[dict]:
+        """Generate 2-Mark, 5-Mark, or Viva exam questions with model answers and examiner checklists."""
+        context = self._select_context(
+            topic=topic, page_range=page_range, source_filter=source_filter
+        )
+
+        schema = {
+            "type": "object",
+            "properties": {
+                "items": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "question": {"type": "string"},
+                            "model_answer": {"type": "string"},
+                            "key_terms": {
+                                "type": "array",
+                                "items": {"type": "string"},
+                            },
+                            "source": {"type": "string"},
+                            "page": {"type": "integer"},
+                        },
+                        "required": [
+                            "question",
+                            "model_answer",
+                            "key_terms",
+                            "source",
+                            "page",
+                        ],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["items"],
+            "additionalProperties": False,
+        }
+
+        type_instructions = {
+            "2-Mark Short Answer": (
+                "Write crisp exam short-answer questions (define, distinguish, or state why). "
+                "Each model_answer should be 2-4 focused sentences directly earning full marks."
+            ),
+            "5-Mark Long Answer": (
+                "Write structured descriptive exam questions (explain, compare, or walk through a workflow). "
+                "Format each model_answer with a 1-sentence intro followed by 4-6 clear Markdown bullet points "
+                "covering the core points from the Context."
+            ),
+            "Viva / Oral Prep": (
+                "Write direct conceptual questions an examiner or interviewer would ask out loud. "
+                "Each model_answer should be a confident, clear spoken explanation (3-5 sentences) "
+                "easy to deliver in 30-45 seconds."
+            ),
+        }
+        guide = type_instructions.get(
+            question_type, type_instructions["5-Mark Long Answer"]
+        )
+
+        system_prompt = (
+            "You are StudyGen, preparing students for written university exams and vivas "
+            "strictly from the provided Context.\n"
+            "Rules:\n"
+            f"- Question format ({question_type}): {guide}\n"
+            "- In 'key_terms', list 3-5 exact concepts, terms, or steps from the Context that "
+            "an examiner looks for when awarding marks.\n"
+            "- Set 'source' and 'page' to the exact filename and integer page number from the excerpt header.\n"
+            "- Never add facts outside the Context."
+        )
+
+        focus_note = f"Focus on the topic: {topic.strip()}\n" if topic.strip() else ""
+        user_prompt = (
+            f"{focus_note}"
+            f"Create exactly {num_questions} '{question_type}' questions from the Context below.\n\n"
+            f"Context:\n{context}"
+        )
+
+        response = self.rag.client.chat.completions.create(
+            model=self.rag.model_name,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            temperature=0.2,
+            max_completion_tokens=2800,
+            reasoning_effort="low",
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "exam_qa_prep",
+                    "strict": True,
+                    "schema": schema,
+                },
+            },
+        )
+
+        content = (response.choices[0].message.content or "{}").strip()
+        items = json.loads(content).get("items", [])
+        for item in items:
+            item["model_answer"] = clean_citations(item.get("model_answer", ""))
+        return items
 
 
 if __name__ == "__main__":
-    print("Loading StudyGenRAG and StudyTools...")
+    print("Testing Multi-PDF Library & Exam Prep backend...")
     rag = StudyGenRAG()
     tools = StudyTools(rag)
 
-    stats = tools.get_document_stats()
-    print(f"Document Stats: {stats}\n")
+    print("Indexed PDFs in Library:", rag.store.list_sources(), "\n")
 
-    print("=" * 60)
-    print("1. TESTING QUICK OVERVIEW SUMMARY (Pages 1-3)")
-    summary = tools.generate_summary(mode="Quick Overview", page_range=(1, 3))
-    print(summary[:500], "...\n")
-
-    print("=" * 60)
-    print("2. TESTING FLASHCARDS (3 cards)")
-    cards = tools.generate_flashcards(num_cards=3)
-    for i, card in enumerate(cards, start=1):
-        print(f"Card {i} [{card['tag']} | Page {card['page']}]:")
-        print(f"  Front: {card['front']}")
-        print(f"  Back : {card['back']}\n")
-
-    print("=" * 60)
-    print("3. TESTING PRACTICE QUIZ (2 Medium questions)")
-    quiz = tools.generate_quiz(num_questions=2, difficulty="Medium")
-    for i, q in enumerate(quiz, start=1):
-        print(f"Q{i} (Page {q['page']}): {q['question']}")
-        for opt_idx, opt in enumerate(q["options"]):
-            marker = "*" if opt_idx == q["correct_index"] else " "
-            print(f"  [{marker}] {opt}")
-        print(f"  Explanation: {q['explanation']}\n")
+    for q_type in ["2-Mark Short Answer", "5-Mark Long Answer"]:
+        print("=" * 65)
+        print(f"TESTING: {q_type}")
+        qa_items = tools.generate_exam_qa(question_type=q_type, num_questions=2)
+        for idx, item in enumerate(qa_items, start=1):
+            print(f"\nQ{idx} ({item['source']} | Page {item['page']}): {item['question']}")
+            print(f"Model Answer:\n{item['model_answer']}")
+            print(f"Examiner Key Terms: {', '.join(item['key_terms'])}")
+        print()

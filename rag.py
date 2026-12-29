@@ -8,11 +8,10 @@ from groq import Groq
 from embeddings import MiniLMEmbedder
 from vector_store import LocalVectorStore
 
-# Ensure Windows CMD displays special PDF symbols (bullets, dashes, arrows) safely
+# Ensure Windows CMD displays special PDF symbols safely
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-# Load environment variables from .env in the StudyGen root folder
 ENV_PATH = Path(__file__).resolve().parent / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
@@ -63,21 +62,22 @@ class StudyGenRAG:
         self.top_k = top_k
         self.temperature = temperature
 
-        # Load saved vectors and metadata from disk (no re-embedding needed)
         self.store = LocalVectorStore(store_dir=store_dir)
         self.store.load()
 
-        # Load local ONNX MiniLM embedder to convert incoming questions to vectors
         self.embedder = MiniLMEmbedder()
-
-        # Initialize the official Groq client directly (no LangChain/uuid_utils needed)
         self.client = Groq(api_key=api_key)
 
-    def retrieve(self, question: str, top_k: int | None = None) -> list[dict]:
-        """Embed the question and fetch the top matching chunks from vector_db/."""
+    def retrieve(
+        self,
+        question: str,
+        top_k: int | None = None,
+        source_filter: str | None = None,
+    ) -> list[dict]:
+        """Embed the question and fetch matching chunks (all PDFs or one selected PDF)."""
         k = top_k if top_k is not None else self.top_k
         query_vector = self.embedder.embed_query(question)
-        return self.store.search(query_vector, top_k=k)
+        return self.store.search(query_vector, top_k=k, source_filter=source_filter)
 
     def _build_context(self, matches: list[dict]) -> str:
         """Format retrieved chunks with filename and page number for the LLM."""
@@ -85,7 +85,7 @@ class StudyGenRAG:
         for item in matches:
             source = item["metadata"]["source"]
             page = item["metadata"]["page"]
-            header = f"Excerpt metadata -> File: {source} | Page: {page}"
+            header = f"Excerpt metadata | File: {source} | Page: {page}"
             blocks.append(f"{header}\n{item['text']}")
         return "\n\n---\n\n".join(blocks)
 
@@ -94,23 +94,44 @@ class StudyGenRAG:
         question: str,
         top_k: int | None = None,
         style: str = "Concise",
+        source_filter: str | None = None,
     ) -> dict:
         """Run the full RAG pipeline: Retrieve -> Augment Prompt -> Generate Answer."""
         cleaned_question = question.strip()
         if not cleaned_question:
             return {"answer": "Please enter a question.", "sources": []}
 
-        matches = self.retrieve(cleaned_question, top_k=top_k)
+        matches = self.retrieve(
+            cleaned_question, top_k=top_k, source_filter=source_filter
+        )
+        if not matches:
+            return {
+                "answer": "No study material matched the selected PDF filter.",
+                "sources": [],
+            }
+
         context = self._build_context(matches)
         style_guide = ANSWER_STYLES.get(style, ANSWER_STYLES["Concise"])
 
-        # Strict grounding instructions keep answers faithful to the uploaded PDF
+        # Include filename in citation format whenever chunks come from multiple PDFs
+        unique_files = {m["metadata"]["source"] for m in matches}
+        if len(unique_files) > 1:
+            citation_rule = (
+                "Cite both the file and page number using standard ASCII brackets: "
+                "[filename.pdf, Page X]."
+            )
+        else:
+            citation_rule = (
+                "Copy the exact Page number from each excerpt's header and cite it "
+                "using standard ASCII brackets: [Page X]."
+            )
+
         system_prompt = (
             "You are StudyGen, a helpful study assistant. Answer the student's question "
-            "using ONLY the provided Context excerpts from their study guide.\n\n"
+            "using ONLY the provided Context excerpts from their study guides.\n\n"
             "Rules:\n"
-            "1. Rely strictly on facts stated in the Context. Do not add outside knowledge or extra claims.\n"
-            "2. Copy the exact Page number from each excerpt's header and cite it using standard ASCII brackets: [Page X].\n"
+            "1. Rely strictly on facts stated in the Context. Do not add outside knowledge.\n"
+            f"2. {citation_rule}\n"
             "3. If the Context does not contain enough information to answer the question, "
             "respond clearly: 'I could not find that information in the uploaded study guide.'\n"
             f"4. Style instruction ({style}): {style_guide}"
@@ -123,7 +144,7 @@ class StudyGenRAG:
         )
 
         response = self.client.chat.completions.create(
-            model=self.model_name,
+            model=self.rag_model if hasattr(self, "rag_model") else self.model_name,
             messages=[
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_prompt},
@@ -138,24 +159,3 @@ class StudyGenRAG:
             "answer": clean_citations(raw_answer),
             "sources": matches,
         }
-
-
-if __name__ == "__main__":
-    print("Initializing StudyGen RAG pipeline...")
-    rag = StudyGenRAG()
-    print(f"Ready! Loaded {len(rag.store.chunks)} chunks | Model: {rag.model_name}\n")
-
-    test_cases = [
-        ("What was ELIZA?", "Explain Simply (ELI5)"),
-        ("What temperature setting is recommended for StudyGen and why?", "Exam-Ready"),
-        ("What is the capital of France?", "Concise"),
-    ]
-
-    for question, style in test_cases:
-        print("=" * 70)
-        print(f"Style: {style} | Question: {question}\n")
-
-        result = rag.ask(question, style=style)
-        print("Answer:")
-        print(result["answer"])
-        print()
